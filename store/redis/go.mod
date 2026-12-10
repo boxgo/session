@@ -4,7 +4,7 @@ go 1.19
 
 require (
 	github.com/alicebob/miniredis/v2 v2.37.0
-	github.com/boxgo/session v0.1.1
+	github.com/boxgo/session v0.1.4
 	github.com/bytedance/sonic v1.12.6
 	github.com/redis/go-redis/v9 v9.7.3
 	github.com/vmihailenco/msgpack/v5 v5.4.1

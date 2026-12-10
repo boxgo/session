@@ -1,15 +1,17 @@
 package redis
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/boxgo/session"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
-// sessionWire 为 Redis 中 Session 的紧凑形态：短键 + 时间为 UTC Unix 秒（纳秒在编解码时丢弃）。
+// sessionWire 为 Redis 中 Session 的紧凑形态：短键 + 时间为 UTC Unix 秒，n 可选并保留四个时间的纳秒部分。
 type sessionWire struct {
 	I string            `json:"i" msgpack:"i"`
 	U string            `json:"u" msgpack:"u"`
@@ -18,6 +20,7 @@ type sessionWire struct {
 	M int64             `json:"m" msgpack:"m"`
 	E int64             `json:"e" msgpack:"e"`
 	D *int64            `json:"d,omitempty" msgpack:"d,omitempty"`
+	N *[4]int32         `json:"n,omitempty" msgpack:"n,omitempty"`
 }
 
 func sessionToWire(s *session.Session) sessionWire {
@@ -36,33 +39,116 @@ func sessionToWire(s *session.Session) sessionWire {
 		d := s.DeletedAt.Unix()
 		w.D = &d
 	}
+	fractions := [4]int32{int32(s.CreatedAt.Nanosecond()), int32(s.UpdatedAt.Nanosecond()), int32(s.ExpiresAt.Nanosecond()), int32(s.DeletedAt.Nanosecond())}
+	if fractions != [4]int32{} {
+		w.N = &fractions
+	}
 	return w
 }
 
-func wireApplyToSession(s *session.Session, w sessionWire) {
+func wireApplyToSession(s *session.Session, w sessionWire) error {
+	var fractions [4]int32
+	if w.N != nil {
+		fractions = *w.N
+		for _, n := range fractions {
+			if n < 0 || n >= 1e9 {
+				return fmt.Errorf("redis: invalid subsecond timestamp %d", n)
+			}
+		}
+	}
 	s.ID = w.I
 	s.UserID = w.U
 	s.Payload = w.P
-	s.CreatedAt = time.Unix(w.C, 0).UTC()
-	s.UpdatedAt = time.Unix(w.M, 0).UTC()
-	s.ExpiresAt = time.Unix(w.E, 0).UTC()
+	s.CreatedAt = time.Unix(w.C, int64(fractions[0])).UTC()
+	s.UpdatedAt = time.Unix(w.M, int64(fractions[1])).UTC()
+	s.ExpiresAt = time.Unix(w.E, int64(fractions[2])).UTC()
 	if w.D != nil {
-		s.DeletedAt = time.Unix(*w.D, 0).UTC()
+		s.DeletedAt = time.Unix(*w.D, int64(fractions[3])).UTC()
 	} else {
 		s.DeletedAt = time.Time{}
 	}
+	return nil
+}
+
+type jsonSession struct {
+	Version int `json:"v"`
+	sessionWire
+}
+
+func jsonSessionRecord(s *session.Session) jsonSession {
+	return jsonSession{Version: 1, sessionWire: sessionToWire(s)}
 }
 
 func marshalSessionJSON(s *session.Session) ([]byte, error) {
-	return json.Marshal(sessionToWire(s))
+	return json.Marshal(jsonSessionRecord(s))
 }
 
 func unmarshalSessionJSON(data []byte, s *session.Session) error {
-	var m map[string]interface{}
-	if err := json.Unmarshal(data, &m); err != nil {
+	return decodeJSON(data, s, json.Unmarshal)
+}
+
+// Current writers put the format version first. Reordered versioned records
+// still receive the same validation; unversioned records keep legacy coercions.
+func decodeJSON(data []byte, s *session.Session, unmarshal func([]byte, interface{}) error) error {
+	if !bytes.HasPrefix(bytes.TrimSpace(data), []byte(`{"v":`)) {
+		var m map[string]interface{}
+		if err := unmarshal(data, &m); err != nil {
+			return err
+		}
+		if _, versioned := m["v"]; !versioned {
+			return applyLooseSessionMap(s, m)
+		}
+	}
+
+	// Pointers distinguish a missing timestamp from the Unix epoch.
+	var record struct {
+		Version int               `json:"v"`
+		I       string            `json:"i"`
+		U       string            `json:"u"`
+		P       map[string]string `json:"p"`
+		D       *int64            `json:"d"`
+		C       *int64            `json:"c"`
+		M       *int64            `json:"m"`
+		E       *int64            `json:"e"`
+		N       []int32           `json:"n"`
+	}
+	if err := unmarshal(data, &record); err != nil {
 		return err
 	}
-	return applyLooseSessionMap(s, m)
+	if record.Version != 1 {
+		return fmt.Errorf("redis: unsupported JSON session version %d", record.Version)
+	}
+	if record.I == "" || record.U == "" || record.C == nil || record.M == nil || record.E == nil {
+		return fmt.Errorf("redis: incomplete version 1 session")
+	}
+	// encoding/json accepts null as the zero value for string map entries and
+	// array elements. Our writer omits optional fields and never emits null.
+	if bytes.Contains(data, []byte("null")) {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		for {
+			token, err := dec.Token()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			if token == nil {
+				return fmt.Errorf("redis: unexpected null in version 1 session")
+			}
+		}
+	}
+	w := sessionWire{
+		I: record.I, U: record.U, P: record.P,
+		C: *record.C, M: *record.M, E: *record.E, D: record.D,
+	}
+	if record.N != nil {
+		if len(record.N) != 4 {
+			return fmt.Errorf("redis: expected four subsecond timestamp components")
+		}
+		w.N = (*[4]int32)(record.N)
+	}
+	return wireApplyToSession(s, w)
 }
 
 func marshalSessionMsgpack(s *session.Session) ([]byte, error) {
@@ -74,8 +160,7 @@ func unmarshalSessionMsgpack(data []byte, s *session.Session) error {
 	if err := msgpack.Unmarshal(data, &w); err != nil {
 		return err
 	}
-	wireApplyToSession(s, w)
-	return nil
+	return wireApplyToSession(s, w)
 }
 
 func applyLooseSessionMap(s *session.Session, m map[string]interface{}) error {

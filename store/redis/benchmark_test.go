@@ -2,20 +2,22 @@ package redis_test
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/boxgo/session"
 	sessredis "github.com/boxgo/session/store/redis"
-	"github.com/alicebob/miniredis/v2"
 	goredis "github.com/redis/go-redis/v9"
 )
 
 func BenchmarkManagerOpenRedisMulti(b *testing.B) {
 	ctx := context.Background()
-	manager, cleanup := newRedisBenchmarkManager(b)
-	defer cleanup()
+	manager := newRedisBenchmarkManager(b)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -30,8 +32,7 @@ func BenchmarkManagerOpenRedisMulti(b *testing.B) {
 
 func BenchmarkManagerOpenRedisMultiEventOff(b *testing.B) {
 	ctx := context.Background()
-	manager, cleanup := newRedisBenchmarkManagerWithEvent(b, false)
-	defer cleanup()
+	manager := newRedisBenchmarkManagerWithEvent(b, false)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -46,8 +47,7 @@ func BenchmarkManagerOpenRedisMultiEventOff(b *testing.B) {
 
 func BenchmarkManagerRefreshRedis(b *testing.B) {
 	ctx := context.Background()
-	manager, cleanup := newRedisBenchmarkManager(b)
-	defer cleanup()
+	manager := newRedisBenchmarkManager(b)
 
 	if _, err := manager.Open(ctx, "u1", "s1", time.Hour, 24*time.Hour, nil); err != nil {
 		b.Fatalf("open failed: %v", err)
@@ -64,8 +64,7 @@ func BenchmarkManagerRefreshRedis(b *testing.B) {
 
 func BenchmarkManagerRefreshRedisEventOff(b *testing.B) {
 	ctx := context.Background()
-	manager, cleanup := newRedisBenchmarkManagerWithEvent(b, false)
-	defer cleanup()
+	manager := newRedisBenchmarkManagerWithEvent(b, false)
 
 	if _, err := manager.Open(ctx, "u1", "s1", time.Hour, 24*time.Hour, nil); err != nil {
 		b.Fatalf("open failed: %v", err)
@@ -165,8 +164,7 @@ func sampleSessionForCodecBench() *session.Session {
 
 func BenchmarkManagerListByUserRedis(b *testing.B) {
 	ctx := context.Background()
-	manager, cleanup := newRedisBenchmarkManager(b)
-	defer cleanup()
+	manager := newRedisBenchmarkManager(b)
 
 	for i := 0; i < 1024; i++ {
 		id := strconv.Itoa(i)
@@ -186,8 +184,7 @@ func BenchmarkManagerListByUserRedis(b *testing.B) {
 
 func BenchmarkManagerListByUserRedisEventOff(b *testing.B) {
 	ctx := context.Background()
-	manager, cleanup := newRedisBenchmarkManagerWithEvent(b, false)
-	defer cleanup()
+	manager := newRedisBenchmarkManagerWithEvent(b, false)
 
 	for i := 0; i < 1024; i++ {
 		id := strconv.Itoa(i)
@@ -205,6 +202,24 @@ func BenchmarkManagerListByUserRedisEventOff(b *testing.B) {
 	}
 }
 
+func BenchmarkManagerListActiveUsersRedis(b *testing.B) {
+	ctx := context.Background()
+	manager := newRedisBenchmarkManagerWithEvent(b, false)
+	seedGlobalSessions(b, ctx, manager, 1024)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		users, err := manager.ListActiveUsers(ctx)
+		if err != nil {
+			b.Fatalf("list active users: %v", err)
+		}
+		if len(users) != 64 {
+			b.Fatalf("got %d active users, want 64", len(users))
+		}
+	}
+}
+
 func BenchmarkManagerListByUserRedisScale(b *testing.B) {
 	scales := []int{10, 100, 1000, 5000}
 
@@ -212,8 +227,7 @@ func BenchmarkManagerListByUserRedisScale(b *testing.B) {
 		scale := scale
 		b.Run("sessions_"+strconv.Itoa(scale), func(b *testing.B) {
 			ctx := context.Background()
-			manager, cleanup := newRedisBenchmarkManager(b)
-			defer cleanup()
+			manager := newRedisBenchmarkManager(b)
 			seedUserSessions(b, ctx, manager, "u1", scale)
 
 			b.ReportAllocs()
@@ -234,8 +248,7 @@ func BenchmarkManagerOpenRedisScale(b *testing.B) {
 		scale := scale
 		b.Run("sessions_"+strconv.Itoa(scale), func(b *testing.B) {
 			ctx := context.Background()
-			manager, cleanup := newRedisBenchmarkManagerWithEvent(b, false)
-			defer cleanup()
+			manager := newRedisBenchmarkManagerWithEvent(b, false)
 			seedGlobalSessions(b, ctx, manager, scale)
 
 			b.ReportAllocs()
@@ -257,8 +270,7 @@ func BenchmarkManagerGetRedisScale(b *testing.B) {
 		scale := scale
 		b.Run("sessions_"+strconv.Itoa(scale), func(b *testing.B) {
 			ctx := context.Background()
-			manager, cleanup := newRedisBenchmarkManagerWithEvent(b, false)
-			defer cleanup()
+			manager := newRedisBenchmarkManagerWithEvent(b, false)
 			sessionIDs := seedGlobalSessions(b, ctx, manager, scale)
 
 			b.ReportAllocs()
@@ -273,44 +285,75 @@ func BenchmarkManagerGetRedisScale(b *testing.B) {
 	}
 }
 
-func newRedisBenchmarkManager(b *testing.B) (*session.Manager, func()) {
+func newRedisBenchmarkManager(b *testing.B) *session.Manager {
 	return newRedisBenchmarkManagerWithCodecAndEvent(b, sessredis.JSONCodec(), true)
 }
 
-func newRedisBenchmarkManagerWithEvent(b *testing.B, eventEnabled bool) (*session.Manager, func()) {
+func newRedisBenchmarkManagerWithEvent(b *testing.B, eventEnabled bool) *session.Manager {
 	return newRedisBenchmarkManagerWithCodecAndEvent(b, sessredis.JSONCodec(), eventEnabled)
 }
 
-func newRedisBenchmarkManagerWithCodecAndEvent(b *testing.B, codec sessredis.Codec, eventEnabled bool) (*session.Manager, func()) {
+func newRedisBenchmarkManagerWithCodecAndEvent(b *testing.B, codec sessredis.Codec, eventEnabled bool) *session.Manager {
 	b.Helper()
 
-	svr, err := miniredis.Run()
-	if err != nil {
-		b.Fatalf("start miniredis failed: %v", err)
-	}
-
-	client := goredis.NewClient(&goredis.Options{Addr: svr.Addr()})
+	client := newBenchmarkClient(b)
 	store := sessredis.NewRedisStoreWithCodec(client, "bench", codec)
-	manager := session.NewManager(
+	return session.NewManager(
 		store,
 		session.WithMode(session.ModeMulti),
 		session.WithEventEnabled(eventEnabled),
 	)
+}
 
-	cleanup := func() {
-		_ = client.Close()
-		svr.Close()
+func newBenchmarkClient(b *testing.B) *goredis.Client {
+	b.Helper()
+	var opts goredis.Options
+	if binary := os.Getenv("SESSION_BENCH_REDIS_SERVER"); binary != "" {
+		// Keep the socket name below the Unix path limit, including on macOS.
+		dir, err := os.MkdirTemp("/tmp", "session-redis-")
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { os.RemoveAll(dir) })
+		opts.Network = "unix"
+		opts.Addr = filepath.Join(dir, "redis.sock")
+		cmd := exec.Command(binary, "--port", "0", "--unixsocket", opts.Addr,
+			"--unixsocketperm", "700", "--dir", dir, "--save", "", "--appendonly", "no")
+		if err := cmd.Start(); err != nil {
+			b.Fatalf("start redis-server: %v", err)
+		}
+		b.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+	} else {
+		svr, err := miniredis.Run()
+		if err != nil {
+			b.Fatalf("start miniredis: %v", err)
+		}
+		b.Cleanup(svr.Close)
+		opts.Addr = svr.Addr()
 	}
+	client := goredis.NewClient(&opts)
+	b.Cleanup(func() { client.Close() })
 
-	return manager, cleanup
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for {
+		if err := client.Ping(ctx).Err(); err == nil {
+			return client
+		} else if ctx.Err() != nil {
+			b.Fatalf("wait for benchmark Redis on %s: %v", opts.Addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func benchRedisCodecEventOffOpen(b *testing.B, codec sessredis.Codec) {
 	b.Helper()
 	b.Run(codec.Name(), func(b *testing.B) {
 		ctx := context.Background()
-		manager, cleanup := newRedisBenchmarkManagerWithCodecAndEvent(b, codec, false)
-		defer cleanup()
+		manager := newRedisBenchmarkManagerWithCodecAndEvent(b, codec, false)
 
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -334,8 +377,7 @@ func benchRedisCodecEventOffRefresh(b *testing.B, codec sessredis.Codec) {
 	b.Helper()
 	b.Run(codec.Name(), func(b *testing.B) {
 		ctx := context.Background()
-		manager, cleanup := newRedisBenchmarkManagerWithCodecAndEvent(b, codec, false)
-		defer cleanup()
+		manager := newRedisBenchmarkManagerWithCodecAndEvent(b, codec, false)
 
 		payload := map[string]string{
 			"device":  "ios",

@@ -1,7 +1,7 @@
 github.com/alicebob/miniredis/v2 v2.37.0 h1:RheObYW32G1aiJIj81XVt78ZHJpHonHLHW7OLIshq68=
 github.com/alicebob/miniredis/v2 v2.37.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
-github.com/boxgo/session v0.1.1 h1:KA6PBwCM/3KuiPtTQU0YZ6YmHlUOGfacivoZPms8Hpg=
-github.com/boxgo/session v0.1.1/go.mod h1:G7dhMtofzDKPMdMkUr3FqvUvt1SAPjySxX8382Ht8Kg=
+github.com/boxgo/session v0.1.4 h1:KjGONDiE5L3mCWEHFda9BbMSPFdZhFkdhGRJQWCLKi8=
+github.com/boxgo/session v0.1.4/go.mod h1:G7dhMtofzDKPMdMkUr3FqvUvt1SAPjySxX8382Ht8Kg=
 github.com/bsm/ginkgo/v2 v2.12.0 h1:Ny8MWAHyOepLGlLKYmXG4IEkioBysk6GpaRTLC8zwWs=
 github.com/bsm/gomega v1.27.10 h1:yeMWxP2pV2fG3FgAODIY8EiRE3dy0aeFYt4l7wh6yKA=
 github.com/bytedance/sonic v1.12.6 h1:/isNmCUF2x3Sh8RAp/4mh4ZGkcFAX/hLrzrK3AvpRzk=

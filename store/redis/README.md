@@ -15,6 +15,8 @@ go get github.com/boxgo/session/store/redis@latest
 
 `require github.com/boxgo/session` 使用 **semver 或伪版本**（勿提交 `replace => ../..`）。固定版本时子模块 Git tag 为 **`store/redis/vX.Y.Z`**（与根目录 `vX.Y.Z` 不同）。**打 tag / Release** 见根目录 [README.md](../../README.md) 中「参与开发」。**升级主模块依赖版本** 见根 README 同章「升级 redis 子模块对主模块 session 的依赖」。
 
+当前工作区的分桶功能依赖支持 `Manager.Create` 的核心模块。本地使用仓库的 `go.work` 联编两个模块。独立发布时先发布包含 ID 签发功能的核心版本，再更新本子模块的 `go.mod`。当前声明的核心模块 v0.1.4 会拒绝空 ID。
+
 ## 快速使用
 
 ```go
@@ -42,19 +44,34 @@ store := sessredis.NewRedisStoreWithCodec(cli, "myapp:session", sessredis.SonicC
 store := sessredis.NewRedisStoreWithCodec(cli, "myapp:session", sessredis.MsgpackCodec())
 ```
 
+JSON 和 Sonic 写入的会话以 `"v":1` 标记紧凑格式，解码时直接读取带类型的字段。现有无版本的短键 JSON、旧长键和 RFC3339 时间仍可读取。每条紧凑 JSON 的版本标记占 6 字节。Msgpack 沿用既有字段编码。
+
 实现 `sessredis.Codec` 即可接入自定义序列化格式。
 
 ## Redis 键与索引（约定）
 
-以下键均带 `prefix` 前缀：
+普通前缀下，Redis Cluster 和 Ring 按用户分成 64 个桶。例如前缀为 `app`、桶号为 12（十六进制 `0c`）时，使用以下键：
 
-| 模式 | 说明 |
-|------|------|
-| `{prefix}:session:{sessionID}` | 会话主数据（`STRING`，值为紧凑 `Session`：`i,u,p,c,m,e,d`，其中 `c,m,e,d` 为 **UTC Unix 秒**（整数）；解码仍支持 RFC3339 字符串与旧键名 `id,userId,...`） |
-| `{prefix}:user:{userID}` | 用户会话索引（`ZSET`，member 为 `sessionID`，score 为更新时间 Unix 秒） |
-| `{prefix}:deleted` | 待物理清理索引（`ZSET`，member 为 `userID` + 分隔符 + `sessionID`，score 为 `DeletedAt` Unix 秒） |
+| 键 | 类型和用途 |
+| --- | --- |
+| `app:{session-bucket-12}:session:<ID>` | STRING，会话主记录，物理过期时间为 `DeletedAt`，向上取整到毫秒。 |
+| `app:{session-bucket-12}:user:<userID>` | ZSET，按更新时间（秒）倒序列出会话，同一秒内按 ID 逆字典序排列。 |
+| `app:{session-bucket-12}:deleted` | ZSET，保存本桶会话的删除期限，供 `Purge` 分批清理。 |
 
-有 `DeletedAt` 时会话主键可配合 Redis 过期时间做自动过期；`Purge` 会按删除索引与用户索引做清理。批量读写使用 pipeline 降低 RTT。
+通过配套的核心模块调用 `mgr.Create(ctx, userID, ttl, deleteAfter, payload)` 即可签发新会话，或在 `mgr.Open` 的 ID 参数传空字符串。分桶 ID 形如 `s1.0c.<token>`，令牌来自 32 字节加密随机数；调用方应完整保存返回的 `Session.ID`。读、续期和删除从 ID 取桶号，按用户操作则根据用户 ID 定位桶。
+
+封装 Redis Store 时，转发 `FormatSessionID` 支持新 ID 签发，转发 `ValidateSessionID` 保留底层对显式 ID 的校验规则。只暴露 `session.Store` 的装饰器使用基础操作时，Manager 对完整的 `s1` 分桶 ID 执行归属校验，发现跨桶会在撤销任何已有会话前返回 `ErrInvalidArgument`。
+
+单实例、Sentinel 和带显式 hash tag 的命名空间沿用单组索引。Cluster 前缀形如 `app:{sessions}` 时，整个命名空间固定在一个槽。普通 Cluster 前缀采用新的分桶键布局。若 `app` 用于分桶，其子前缀 `app:{session-bucket-0}` 至 `app:{session-bucket-63}` 为内部保留前缀，给其他 Store 选择独立的命名空间。
+
+## 一致性和并发
+
+- **多会话创建**。`Create` 和传空 ID 的 `Open` 使用同槽 Lua 脚本。脚本先检查会话主键、目标用户索引和删除索引中的对应条目，再统一写入。命中脚本缓存时一次 `EVALSHA` 完成。节点首次执行或缓存清空后，客户端用 `EVAL` 加载并执行。ID 已被占用时返回 `session.ErrSessionIDConflict`，包括撤销后仍有索引等待清理的情况。如果 Redis 已提交而应答丢失，客户端重试同一 ID 时也可能收到此错误。
+- **重开、续期和单会话登录**。显式 ID 的 `Open` 和 `Refresh` 使用条件事务。单会话登录同时监视用户索引，在事务内替换该用户的其他会话。并发冲突可返回 `redis.TxFailedErr`。
+- **会话归属**。分桶模式拒绝与目标用户桶号不匹配的 ID。跨桶换绑时用新用户创建新会话并撤销旧会话，这两个调用分别提交。
+- **聚合查询和清理**。`ListUsers` 和 `ListActiveUsers` 汇总各桶用户，`Purge` 清理各桶的到期索引。每批独立提交。中途失败时，`Manager.Purge` 同时返回已确认清理的 ID 和错误，并按监听设置发布这些 ID 对应的事件。
+- **Redis Ring**。键使用桶 hash tag 路由到同一分片；节点离线期间的数据可用性取决于 Ring 的重分片行为。
+- **事件**。Manager 在当前进程发布非阻塞通知。网络超时也可能发生在 Redis 提交成功之后。
 
 ## 本目录开发与测试
 

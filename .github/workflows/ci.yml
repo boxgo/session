@@ -30,7 +30,7 @@ jobs:
             store/redis/go.sum
 
       - name: go test ./...
-        run: go test ./... -count=1
+        run: go test -count=1 ./... ./store/redis/...
 
   benchmark:
     name: Benchmarks (Go ${{ matrix.go-version }})
@@ -51,4 +51,4 @@ jobs:
             store/redis/go.sum
 
       - name: go test -bench
-        run: go test ./... -run='^$' -bench=. -benchmem -count=1 -benchtime=200ms
+        run: go test -run='^$' -bench=. -benchmem -count=1 -benchtime=200ms ./... ./store/redis/...

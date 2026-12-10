@@ -6,12 +6,11 @@ import (
 	"time"
 
 	"github.com/boxgo/session"
-	"github.com/boxgo/session/store/memory"
 )
 
 func TestManagerSingleMode(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 
 	now := time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
 	manager := session.NewManager(
@@ -51,7 +50,7 @@ func TestManagerSingleMode(t *testing.T) {
 
 func TestManagerRefreshExpiredNotDeleted(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 
 	now := time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
 	manager := session.NewManager(
@@ -87,7 +86,7 @@ func TestManagerRefreshExpiredNotDeleted(t *testing.T) {
 
 func TestManagerRefreshDeletedSession(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 
 	now := time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
 	manager := session.NewManager(
@@ -107,7 +106,7 @@ func TestManagerRefreshDeletedSession(t *testing.T) {
 
 func TestManagerListenerAndPurge(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 
 	now := time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
 	manager := session.NewManager(
@@ -154,7 +153,7 @@ func TestManagerListenerAndPurge(t *testing.T) {
 
 func TestManagerDeleteByUser(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 
 	now := time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
 	manager := session.NewManager(
@@ -195,7 +194,7 @@ func TestManagerDeleteByUser(t *testing.T) {
 
 func TestManagerEventDisabled(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 	manager := session.NewManager(
 		store,
 		session.WithEventEnabled(false),
@@ -232,7 +231,7 @@ func TestManagerEventDisabled(t *testing.T) {
 
 func TestManagerListActiveUsers(t *testing.T) {
 	ctx := context.Background()
-	store := memory.NewMemoryStore()
+	store := newTestStore()
 
 	now := time.Date(2026, 4, 9, 10, 0, 0, 0, time.UTC)
 	manager := session.NewManager(

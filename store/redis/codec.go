@@ -41,15 +41,11 @@ type sonicCodec struct{}
 func (sonicCodec) Name() string { return "sonic" }
 
 func (sonicCodec) Marshal(sess *session.Session) ([]byte, error) {
-	return sonic.Marshal(sessionToWire(sess))
+	return sonic.Marshal(jsonSessionRecord(sess))
 }
 
 func (sonicCodec) Unmarshal(data []byte, sess *session.Session) error {
-	var m map[string]interface{}
-	if err := sonic.Unmarshal(data, &m); err != nil {
-		return err
-	}
-	return applyLooseSessionMap(sess, m)
+	return decodeJSON(data, sess, sonic.Unmarshal)
 }
 
 // JSONCodec 返回 JSON 编解码器。

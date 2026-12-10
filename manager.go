@@ -2,6 +2,11 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"hash/fnv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,9 +14,11 @@ import (
 
 // Manager 提供用户会话生命周期管理能力。
 type Manager struct {
-	store Store
-	mode  SessionMode
-	nowFn func() time.Time
+	store         Store
+	extensions    Store
+	ownsSnapshots bool
+	mode          SessionMode
+	nowFn         func() time.Time
 	// eventEnabled 控制是否开启会话事件发布与订阅。
 	eventEnabled bool
 
@@ -32,6 +39,14 @@ func NewManager(store Store, opts ...Option) *Manager {
 		eventEnabled: false,
 		listeners:    make(map[uint64]chan SessionEvent),
 	}
+	// A concrete decorator can inherit a built-in store's optional methods while
+	// overriding Get or Upsert. Run those operations through the decorator.
+	if owner, ok := store.(interface{ SupportsSessionExtensions(Store) bool }); !ok || owner.SupportsSessionExtensions(store) {
+		m.extensions = store
+	}
+	if snapshots, ok := m.extensions.(SnapshotStore); ok {
+		m.ownsSnapshots = snapshots.OwnsSessionSnapshots()
+	}
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -39,7 +54,12 @@ func NewManager(store Store, opts ...Option) *Manager {
 	return m
 }
 
-// Open 创建或更新会话。
+// Create 创建新会话，由库生成 ID；调用方使用返回的 Session.ID 读取或续期。
+func (m *Manager) Create(ctx context.Context, userID string, ttl, deleteAfter time.Duration, payload map[string]string) (*Session, error) {
+	return m.Open(ctx, userID, "", ttl, deleteAfter, payload)
+}
+
+// Open 创建或更新会话。sessionID 为空时签发新 ID，显式 ID 须符合存储后端的路由规则。
 // ttl 控制过期时间，deleteAfter 控制删除时间（到点后不可刷新）。
 func (m *Manager) Open(
 	ctx context.Context,
@@ -47,27 +67,25 @@ func (m *Manager) Open(
 	ttl, deleteAfter time.Duration,
 	payload map[string]string,
 ) (*Session, error) {
-	if userID == "" || sessionID == "" || ttl <= 0 {
+	if userID == "" || ttl <= 0 {
 		return nil, ErrInvalidArgument
+	}
+	issuedID := sessionID == ""
+	if issuedID {
+		var secret [32]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			return nil, err
+		}
+		sessionID = base64.RawURLEncoding.EncodeToString(secret[:])
+		if formatter, ok := m.store.(SessionIDFormatter); ok {
+			sessionID = formatter.FormatSessionID(userID, sessionID)
+			if sessionID == "" {
+				return nil, ErrInvalidArgument
+			}
+		}
 	}
 
 	now := m.nowFn()
-	if m.mode == ModeSingle {
-		// 单会话模式下，先软删除同用户其他会话。
-		replacedIDs, err := m.deleteOtherSessions(ctx, userID, sessionID, now)
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range replacedIDs {
-			m.publish(SessionEvent{
-				Type:      EventReplaced,
-				SessionID: id,
-				UserID:    userID,
-				At:        now,
-			})
-		}
-	}
-
 	session := &Session{
 		ID:        sessionID,
 		UserID:    userID,
@@ -78,41 +96,99 @@ func (m *Manager) Open(
 		DeletedAt: calcDeletedAt(now, deleteAfter),
 	}
 
-	if current, err := m.store.Get(ctx, sessionID); err == nil && current != nil {
-		if current.UserID != userID {
-			// 同一个 sessionID 被其他用户占用时，先下线旧会话归属。
-			if err := m.store.Delete(ctx, sessionID, now); err != nil {
-				return nil, err
-			}
-			if m.eventEnabled {
-				m.publish(SessionEvent{
-					Type:      EventReplaced,
-					SessionID: sessionID,
-					UserID:    current.UserID,
-					At:        now,
-					Session:   current.Clone(),
-				})
-			}
-		} else {
-			session.CreatedAt = current.CreatedAt
+	if creator, ok := m.extensions.(SessionCreator); ok && issuedID && m.mode == ModeMulti {
+		created, err := creator.CreateSession(ctx, session)
+		if err != nil {
+			return nil, err
 		}
-	}
-
-	if err := m.store.Upsert(ctx, session); err != nil {
+		if !created {
+			return nil, ErrSessionIDConflict
+		}
+	} else if opener, ok := m.extensions.(SessionOpener); ok {
+		previous, ids, err := opener.OpenSession(ctx, session, m.mode == ModeSingle)
+		if err != nil {
+			return nil, err
+		}
+		m.publishIDs(EventReplaced, ids, userID, now)
+		if previous != nil {
+			m.publishSession(EventReplaced, previous, now)
+		}
+	} else if err := m.openFallback(ctx, session); err != nil {
 		return nil, err
 	}
+	m.publishSession(EventCreated, session, now)
+	return m.snapshot(session), nil
+}
 
-	if m.eventEnabled {
-		m.publish(SessionEvent{
-			Type:      EventCreated,
-			SessionID: session.ID,
-			UserID:    session.UserID,
-			At:        now,
-			Session:   session.Clone(),
-		})
+// openFallback 使用基础 Store 方法；各步独立提交，事件随成功的变更发布。
+func (m *Manager) openFallback(ctx context.Context, sess *Session) error {
+	if validator, ok := m.store.(SessionIDValidator); ok {
+		if err := validator.ValidateSessionID(sess.UserID, sess.ID); err != nil {
+			return err
+		}
+	} else if routedIDOwnerMismatch(sess.UserID, sess.ID) {
+		return ErrInvalidArgument
 	}
+	current, err := m.store.Get(ctx, sess.ID)
+	if err != nil {
+		if !errors.Is(err, ErrSessionNotFound) {
+			return err
+		}
+		current = nil
+	}
+	if m.mode == ModeSingle {
+		others, err := m.store.ListByUser(ctx, sess.UserID)
+		if err != nil {
+			return err
+		}
+		for _, other := range others {
+			if other == nil || other.ID == sess.ID {
+				continue
+			}
+			if err := m.store.Delete(ctx, other.ID, sess.UpdatedAt); err != nil {
+				return err
+			}
+			m.publish(SessionEvent{Type: EventReplaced, SessionID: other.ID, UserID: sess.UserID, At: sess.UpdatedAt})
+		}
+	}
+	if current != nil {
+		if current.UserID == sess.UserID {
+			sess.CreatedAt = current.CreatedAt
+		} else {
+			// 第三方后端可能原地修改 current，先保存删除前的事件快照。
+			notify := m.ListenerCount() != 0
+			if notify && !m.ownsSnapshots {
+				current = current.Clone()
+			}
+			if err := m.store.Delete(ctx, sess.ID, sess.UpdatedAt); err != nil {
+				return err
+			}
+			if notify {
+				m.publishSession(EventReplaced, current, sess.UpdatedAt)
+			}
+		}
+	}
+	return m.store.Upsert(ctx, sess)
+}
 
-	return session.Clone(), nil
+// A decorator exposing only Store hides the backend's routing checks. Recognize
+// the library-issued s1 format before a single-session Open revokes any IDs.
+// Other ID formats belong to the store. A validator can explicitly allow all IDs.
+func routedIDOwnerMismatch(user, id string) bool {
+	const digits = "0123456789abcdef"
+	if len(id) != 6+43 || !strings.HasPrefix(id, "s1.") || id[5] != '.' ||
+		id[3] < '0' || id[3] > '3' || strings.IndexByte(digits, id[4]) < 0 {
+		return false
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(user))
+	bucket := h.Sum32() % 64
+	if id[3] == digits[bucket>>4] && id[4] == digits[bucket&15] {
+		return false
+	}
+	var token [32]byte
+	n, err := base64.RawURLEncoding.Strict().Decode(token[:], []byte(id[6:]))
+	return err == nil && n == len(token)
 }
 
 // Refresh 刷新会话：用当前时间与 Open 相同的语义重算 ExpiresAt（now+ttl）与 DeletedAt（calcDeletedAt(now, deleteAfter)）；仅未到删除时间的会话可刷新。
@@ -122,35 +198,40 @@ func (m *Manager) Refresh(ctx context.Context, sessionID string, ttl, deleteAfte
 	}
 
 	now := m.nowFn()
-	session, err := m.store.Get(ctx, sessionID)
+	expiresAt, deletedAt := now.Add(ttl), calcDeletedAt(now, deleteAfter)
+	var sess *Session
+	var err error
+	if refresher, ok := m.extensions.(SessionRefresher); ok {
+		sess, err = refresher.RefreshSession(ctx, sessionID, now, expiresAt, deletedAt)
+	} else {
+		sess, err = m.refreshFallback(ctx, sessionID, now, expiresAt, deletedAt)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if session == nil {
+	if sess == nil {
 		return nil, ErrSessionNotFound
 	}
-	if !session.DeletedAt.IsZero() && !session.DeletedAt.After(now) {
-		return nil, ErrSessionDeleted
-	}
+	m.publishSession(EventRefreshed, sess, now)
+	return m.snapshot(sess), nil
+}
 
-	session.UpdatedAt = now
-	session.ExpiresAt = now.Add(ttl)
-	session.DeletedAt = calcDeletedAt(now, deleteAfter)
-	if err := m.store.Upsert(ctx, session); err != nil {
+func (m *Manager) refreshFallback(ctx context.Context, id string, now, expiresAt, deletedAt time.Time) (*Session, error) {
+	current, err := m.store.Get(ctx, id)
+	if err != nil {
 		return nil, err
 	}
-
-	if m.eventEnabled {
-		m.publish(SessionEvent{
-			Type:      EventRefreshed,
-			SessionID: session.ID,
-			UserID:    session.UserID,
-			At:        now,
-			Session:   session.Clone(),
-		})
+	if current == nil {
+		return nil, ErrSessionNotFound
 	}
-
-	return session.Clone(), nil
+	if !current.DeletedAt.IsZero() && !current.DeletedAt.After(now) {
+		return nil, ErrSessionDeleted
+	}
+	sess := m.snapshot(current)
+	sess.UpdatedAt = now
+	sess.ExpiresAt = expiresAt
+	sess.DeletedAt = deletedAt
+	return sess, m.store.Upsert(ctx, sess)
 }
 
 // Get 按 sessionID 查询会话。
@@ -172,7 +253,7 @@ func (m *Manager) Get(ctx context.Context, sessionID string, activeOnly bool) (*
 		return nil, ErrSessionNotFound
 	}
 
-	return session.Clone(), nil
+	return m.snapshot(session), nil
 }
 
 // ListByUser 查询某用户下的会话列表。
@@ -187,35 +268,74 @@ func (m *Manager) ListByUser(ctx context.Context, userID string, activeOnly bool
 		return nil, err
 	}
 
-	now := m.nowFn()
-	ans := make([]*Session, 0, len(sessions))
-	for _, session := range sessions {
-		if !activeOnly || session.ActiveAt(now) {
-			ans = append(ans, session.Clone())
-		}
+	if len(sessions) == 0 {
+		return []*Session{}, nil
+	}
+	if m.ownsSnapshots && !activeOnly {
+		return sessions, nil
 	}
 
-	return ans, nil
+	var result []*Session
+	if m.ownsSnapshots {
+		result = sessions[:0]
+	} else {
+		result = make([]*Session, 0, len(sessions))
+	}
+	var now time.Time
+	if activeOnly {
+		now = m.nowFn()
+	}
+	for _, sess := range sessions {
+		if !activeOnly || sess.ActiveAt(now) {
+			result = append(result, m.snapshot(sess))
+		}
+	}
+	// 原地过滤后清除尾部引用，避免保留未返回的 Payload。
+	if m.ownsSnapshots {
+		for i := len(result); i < len(sessions); i++ {
+			sessions[i] = nil
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) snapshot(sess *Session) *Session {
+	if m.ownsSnapshots {
+		return sess
+	}
+	return sess.Clone()
 }
 
 // ListActiveUsers 查询当前活跃用户列表（至少存在一个活跃会话）。
 func (m *Manager) ListActiveUsers(ctx context.Context) ([]string, error) {
+	now := m.nowFn()
+	if store, ok := m.extensions.(ActiveUserStore); ok {
+		users, err := store.ListActiveUsers(ctx, now)
+		if err != nil {
+			return nil, err
+		}
+		if users == nil {
+			return []string{}, nil
+		}
+		return users, nil
+	}
 	userIDs, err := m.store.ListUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
-
 	ans := make([]string, 0, len(userIDs))
 	for _, userID := range userIDs {
-		sessions, e := m.ListByUser(ctx, userID, true)
-		if e != nil {
-			return nil, e
+		sessions, err := m.store.ListByUser(ctx, userID)
+		if err != nil {
+			return nil, err
 		}
-		if len(sessions) > 0 {
-			ans = append(ans, userID)
+		for _, sess := range sessions {
+			if sess.ActiveAt(now) {
+				ans = append(ans, userID)
+				break
+			}
 		}
 	}
-
 	return ans, nil
 }
 
@@ -226,27 +346,38 @@ func (m *Manager) Delete(ctx context.Context, sessionID string) error {
 	}
 
 	now := m.nowFn()
-	session, err := m.store.Get(ctx, sessionID)
+	var sess *Session
+	var err error
+	if deleter, ok := m.extensions.(SessionDeleter); ok {
+		if m.ListenerCount() == 0 {
+			if immediate, ok := m.extensions.(immediateDeleter); ok {
+				return immediate.DeleteSessionNow(ctx, sessionID, now)
+			}
+			return m.store.Delete(ctx, sessionID, now)
+		}
+		sess, err = deleter.DeleteSession(ctx, sessionID, now)
+	} else {
+		sess, err = m.store.Get(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		if sess == nil {
+			return ErrSessionNotFound
+		}
+		if m.ListenerCount() == 0 {
+			return m.store.Delete(ctx, sessionID, now)
+		}
+		if !m.ownsSnapshots {
+			sess = sess.Clone()
+		}
+		err = m.store.Delete(ctx, sessionID, now)
+	}
 	if err != nil {
 		return err
 	}
-	if session == nil {
-		return ErrSessionNotFound
+	if sess != nil {
+		m.publishSession(EventDeleted, sess, now)
 	}
-	if err := m.store.Delete(ctx, sessionID, now); err != nil {
-		return err
-	}
-
-	if m.eventEnabled {
-		m.publish(SessionEvent{
-			Type:      EventDeleted,
-			SessionID: sessionID,
-			UserID:    session.UserID,
-			At:        now,
-			Session:   session.Clone(),
-		})
-	}
-
 	return nil
 }
 
@@ -257,40 +388,27 @@ func (m *Manager) DeleteByUser(ctx context.Context, userID string) error {
 	}
 
 	now := m.nowFn()
-	ids, err := m.store.DeleteByUser(ctx, userID, now)
+	var ids []string
+	var err error
+	if immediate, ok := m.extensions.(immediateDeleter); ok {
+		ids, err = immediate.DeleteUserSessionsNow(ctx, userID, now)
+	} else {
+		ids, err = m.store.DeleteByUser(ctx, userID, now)
+	}
 	if err != nil {
 		return err
 	}
 
-	for _, id := range ids {
-		m.publish(SessionEvent{
-			Type:      EventDeleted,
-			SessionID: id,
-			UserID:    userID,
-			At:        now,
-		})
-	}
-
+	m.publishIDs(EventDeleted, ids, userID, now)
 	return nil
 }
 
-// Purge 物理清理达到删除时间的会话。
+// Purge 物理清理达到删除时间的会话。若部分批次失败，仍返回已确认清理的 ID。
 func (m *Manager) Purge(ctx context.Context) ([]string, error) {
 	now := m.nowFn()
 	ids, err := m.store.Purge(ctx, now)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, id := range ids {
-		m.publish(SessionEvent{
-			Type:      EventPurged,
-			SessionID: id,
-			At:        now,
-		})
-	}
-
-	return ids, nil
+	m.publishIDs(EventPurged, ids, "", now)
+	return ids, err
 }
 
 // Subscribe 注册会话事件监听器。
@@ -346,32 +464,29 @@ func (m *Manager) publish(evt SessionEvent) {
 	defer m.listenerMu.RUnlock()
 
 	for _, ch := range m.listeners {
+		delivery := evt
+		delivery.Session = evt.Session.Clone()
 		// 非阻塞投递：慢消费者会被丢弃，避免影响主链路性能。
 		select {
-		case ch <- evt:
+		case ch <- delivery:
 		default:
 		}
 	}
 }
 
-func (m *Manager) deleteOtherSessions(ctx context.Context, userID, keepSessionID string, now time.Time) ([]string, error) {
-	sessions, err := m.store.ListByUser(ctx, userID)
-	if err != nil {
-		return nil, err
+func (m *Manager) publishSession(typ EventType, sess *Session, at time.Time) {
+	if m.eventEnabled {
+		m.publish(SessionEvent{Type: typ, SessionID: sess.ID, UserID: sess.UserID, At: at, Session: sess})
 	}
+}
 
-	replaced := make([]string, 0, len(sessions))
-	for _, session := range sessions {
-		if session.ID == keepSessionID {
-			continue
-		}
-		if err := m.store.Delete(ctx, session.ID, now); err != nil {
-			return nil, err
-		}
-		replaced = append(replaced, session.ID)
+func (m *Manager) publishIDs(typ EventType, ids []string, user string, at time.Time) {
+	if len(ids) == 0 || m.ListenerCount() == 0 {
+		return
 	}
-
-	return replaced, nil
+	for _, id := range ids {
+		m.publish(SessionEvent{Type: typ, SessionID: id, UserID: user, At: at})
+	}
 }
 
 func calcDeletedAt(now time.Time, deleteAfter time.Duration) time.Time {

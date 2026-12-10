@@ -1,2 +1,2 @@
-// Package store 为 session 的多种存储后端提供子包挂载点（如 memory、redis）；主包仍通过 session.Store 接口注入具体实现。
+// Package store 的 memory 和 redis 子包分别提供进程内和 Redis 会话存储。
 package store

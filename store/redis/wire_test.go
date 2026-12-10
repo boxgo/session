@@ -1,6 +1,7 @@
 package redis_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -107,13 +108,13 @@ func TestSessionDefaultJSONNotCompact(t *testing.T) {
 	if string(b) == `null` {
 		t.Fatal("unexpected null")
 	}
-	// 默认 json 使用导出字段名，不应为短键 i,u,c...
+	// 默认 JSON 使用 Session 定义的长字段名。
 	var m map[string]interface{}
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := m["ID"]; !ok {
-		t.Fatalf("expected default JSON field ID, got keys %v", m)
+	if m["id"] != s.ID || m["userId"] != s.UserID {
+		t.Fatalf("expected default JSON fields id and userId, got keys %v", m)
 	}
 }
 
@@ -139,5 +140,94 @@ func TestWireMsgpackMatchesManual(t *testing.T) {
 	}
 	if string(cb) != string(wb) {
 		t.Fatalf("msgpack bytes differ: codec=%q want=%q", cb, wb)
+	}
+}
+
+func TestWireFractionalTimesAndLegacyReaders(t *testing.T) {
+	base := time.Unix(1700000000, 0).UTC()
+	want := session.Session{
+		ID: "s", UserID: "u", CreatedAt: base.Add(time.Nanosecond), UpdatedAt: base.Add(125 * time.Millisecond),
+		ExpiresAt: base.Add(500*time.Millisecond + time.Nanosecond), DeletedAt: base.Add(time.Second - time.Nanosecond),
+	}
+	type legacySeconds struct {
+		C int64 `json:"c" msgpack:"c"`
+		M int64 `json:"m" msgpack:"m"`
+		E int64 `json:"e" msgpack:"e"`
+		D int64 `json:"d" msgpack:"d"`
+	}
+	for _, c := range []sessredis.Codec{sessredis.JSONCodec(), sessredis.SonicCodec(), sessredis.MsgpackCodec()} {
+		t.Run(c.Name(), func(t *testing.T) {
+			data, err := c.Marshal(&want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got session.Session
+			if err := c.Unmarshal(data, &got); err != nil {
+				t.Fatal(err)
+			}
+			if !got.CreatedAt.Equal(want.CreatedAt) || !got.UpdatedAt.Equal(want.UpdatedAt) || !got.ExpiresAt.Equal(want.ExpiresAt) || !got.DeletedAt.Equal(want.DeletedAt) {
+				t.Fatalf("lost fractional time in %+v", got)
+			}
+			var old legacySeconds
+			if c.Name() == "msgpack" {
+				err = msgpack.Unmarshal(data, &old)
+			} else {
+				err = json.Unmarshal(data, &old)
+			}
+			if err != nil || old != (legacySeconds{base.Unix(), base.Unix(), base.Unix(), base.Unix()}) {
+				t.Fatalf("legacy seconds = %+v, err = %v", old, err)
+			}
+		})
+	}
+}
+
+func TestWireJSONRetainsLooseFields(t *testing.T) {
+	// Short IDs, legacy aliases, non-string payload and zero Unix epoch were
+	// accepted by the older JSON decoders, including with reordered keys.
+	raw := []byte(`{"i":"a","u":"b","c":0,"m":1,"e":2,"payload":{"drop":null,"n":42},"deletedAt":"2026-04-09T10:00:00.123456789Z"}`)
+	for _, c := range []sessredis.Codec{sessredis.JSONCodec(), sessredis.SonicCodec()} {
+		var got session.Session
+		if err := c.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.CreatedAt.Unix() != 0 || len(got.Payload) != 1 || got.Payload["n"] != "42" || got.DeletedAt.Nanosecond() != 123456789 {
+			t.Fatalf("%s: unexpected session %+v", c.Name(), got)
+		}
+	}
+}
+
+func TestVersionedJSONValidatesFields(t *testing.T) {
+	for _, c := range []sessredis.Codec{sessredis.JSONCodec(), sessredis.SonicCodec()} {
+		t.Run(c.Name(), func(t *testing.T) {
+			for _, raw := range []string{
+				`{"v":2,"i":"s","u":"u","c":0,"m":0,"e":0}`,
+				`{"v":1,"i":"s","u":"u","c":0,"m":0}`,
+				`{"i":"s","u":"u","c":"2026-01-01T00:00:00Z","m":0,"e":0,"v":1}`,
+				`{"v":1,"i":"s","u":"u","c":0,"m":0,"e":0,"n":[1,2]}`,
+				`{"v":1,"i":"s","u":"u","c":0,"m":0,"e":0,"n":[0,0,0,1000000000]}`,
+				`{"v":1,"i":"s","u":"u","c":0,"m":0,"e":0,"p":{"k":null}}`,
+			} {
+				var got session.Session
+				if err := c.Unmarshal([]byte(raw), &got); err == nil {
+					t.Errorf("accepted malformed record %s", raw)
+				}
+			}
+			var got session.Session
+			raw := []byte(`{"i":"s","u":"u","c":0,"m":0,"e":0,"p":{"k":"null"},"v":1}`)
+			if err := c.Unmarshal(raw, &got); err != nil || got.Payload["k"] != "null" {
+				t.Fatalf("valid reordered record: got %+v, err = %v", got, err)
+			}
+			data, err := c.Marshal(&got)
+			if err != nil || !bytes.HasPrefix(data, []byte(`{"v":1,`)) {
+				t.Fatalf("encoded version = %q, err = %v", data, err)
+			}
+			legacy := bytes.Replace(data, []byte(`"v":1,`), nil, 1)
+			if len(data)-len(legacy) != 6 {
+				t.Fatalf("unexpected byte overhead: %d", len(data)-len(legacy))
+			}
+			if err := c.Unmarshal(legacy, &got); err != nil || got.Payload["k"] != "null" {
+				t.Fatalf("unversioned compact record: got %+v, err = %v", got, err)
+			}
+		})
 	}
 }
