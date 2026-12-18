@@ -216,6 +216,32 @@ func (m *Manager) Refresh(ctx context.Context, sessionID string, ttl, deleteAfte
 	return m.snapshot(sess), nil
 }
 
+// Expire 立即逻辑过期，保留指定的可恢复期限。
+// 将 ExpiresAt 设为当前时间，并按与 Open、Refresh 相同的规则用 deleteAfter 重算 DeletedAt（小于等于 0 时不设删除期限）。
+// 会话不再活跃，但在删除时间之前仍可 Refresh。已到删除时间时返回 ErrSessionDeleted。
+func (m *Manager) Expire(ctx context.Context, sessionID string, deleteAfter time.Duration) error {
+	if sessionID == "" {
+		return ErrInvalidArgument
+	}
+
+	now := m.nowFn()
+	var sess *Session
+	var err error
+	if refresher, ok := m.extensions.(SessionRefresher); ok {
+		sess, err = refresher.RefreshSession(ctx, sessionID, now, now, calcDeletedAt(now, deleteAfter))
+	} else {
+		sess, err = m.refreshFallback(ctx, sessionID, now, now, calcDeletedAt(now, deleteAfter))
+	}
+	if err != nil {
+		return err
+	}
+	if sess == nil {
+		return ErrSessionNotFound
+	}
+	m.publishSession(EventExpired, sess, now)
+	return nil
+}
+
 func (m *Manager) refreshFallback(ctx context.Context, id string, now, expiresAt, deletedAt time.Time) (*Session, error) {
 	current, err := m.store.Get(ctx, id)
 	if err != nil {

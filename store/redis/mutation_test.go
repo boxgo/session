@@ -209,6 +209,37 @@ func TestMutationsPreserveUndecodableRecord(t *testing.T) {
 	}
 }
 
+func TestExpireKeepsRedisRecordUntilDeletion(t *testing.T) {
+	store, client := mutationFixture(t)
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	mgr := session.NewManager(store, session.WithNowFunc(func() time.Time { return now }))
+	opened, err := mgr.Open(ctx, "alice", "sid", time.Hour, 2*time.Hour, map[string]string{"k": "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Expire(ctx, opened.ID, 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Get(ctx, opened.ID, true); err != session.ErrSessionNotFound {
+		t.Fatalf("expired session still active: %v", err)
+	}
+	saved, err := mgr.Get(ctx, opened.ID, false)
+	if err != nil || !saved.ExpiresAt.Equal(now) || !saved.DeletedAt.Equal(now.Add(30*time.Minute)) || saved.Payload["k"] != "v" {
+		t.Fatalf("saved %+v, error %v", saved, err)
+	}
+	ttl, err := client.PTTL(ctx, store.sessionKey(opened.ID)).Result()
+	if err != nil || ttl <= 0 {
+		t.Fatalf("record TTL = %v, error %v", ttl, err)
+	}
+	if _, err := mgr.Refresh(ctx, opened.ID, time.Minute, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Get(ctx, opened.ID, true); err != nil {
+		t.Fatalf("refresh after expire: %v", err)
+	}
+}
+
 func TestRefreshAndBulkDeleteSnapshots(t *testing.T) {
 	store, _ := mutationFixture(t)
 	ctx := context.Background()

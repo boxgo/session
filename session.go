@@ -24,6 +24,8 @@ const (
 	EventReplaced
 	// EventPurged 会话物理清理事件。
 	EventPurged
+	// EventExpired 会话立即逻辑过期事件（仍可在删除期限前刷新）。
+	EventExpired
 )
 
 // Session 表示用户会话实体。

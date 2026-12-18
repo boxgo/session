@@ -223,7 +223,10 @@ func TestPromotedExtensionsRespectStoreDecorator(t *testing.T) {
 	if _, err := m.Refresh(ctx, "s", time.Hour, time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if s.upserts != 2 {
-		t.Fatalf("decorator saw %d writes, want 2", s.upserts)
+	if err := m.Expire(ctx, "s", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if s.upserts != 3 {
+		t.Fatalf("decorator saw %d writes, want 3", s.upserts)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/boxgo/session"
+	"github.com/boxgo/session/store/memory"
 )
 
 func TestManagerSingleMode(t *testing.T) {
@@ -81,6 +82,74 @@ func TestManagerRefreshExpiredNotDeleted(t *testing.T) {
 
 	if _, err := manager.Get(ctx, "s1", true); err != nil {
 		t.Fatalf("s1 should be active after refresh: %v", err)
+	}
+}
+
+func TestManagerExpireKeepsRecoverableWindow(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
+	for _, store := range []session.Store{newTestStore(), memory.NewMemoryStore()} {
+		manager := session.NewManager(store, session.WithNowFunc(func() time.Time { return now }), session.WithEventEnabled(true))
+		_, events, cancel := manager.Subscribe(1)
+
+		opened, err := manager.Open(ctx, "u1", "s1", time.Hour, 2*time.Hour, map[string]string{"k": "v"})
+		if err != nil {
+			t.Fatalf("open failed: %v", err)
+		}
+		<-events
+		if err := manager.Expire(ctx, "", time.Minute); err != session.ErrInvalidArgument {
+			t.Fatalf("empty id: %v", err)
+		}
+		if err := manager.Expire(ctx, opened.ID, 30*time.Minute); err != nil {
+			t.Fatalf("expire failed: %v", err)
+		}
+		select {
+		case evt := <-events:
+			if evt.Type != session.EventExpired || evt.SessionID != opened.ID || evt.Session == nil || !evt.Session.ExpiresAt.Equal(now) {
+				t.Fatalf("unexpected event: %+v", evt)
+			}
+			evt.Session.Payload["k"] = "mutated"
+		case <-time.After(time.Second):
+			t.Fatal("missing expire event")
+		}
+		if _, err := manager.Get(ctx, opened.ID, true); err != session.ErrSessionNotFound {
+			t.Fatalf("expired session still active: %v", err)
+		}
+		saved, err := manager.Get(ctx, opened.ID, false)
+		if err != nil {
+			t.Fatalf("get expired session: %v", err)
+		}
+		if !saved.ExpiresAt.Equal(now) || !saved.DeletedAt.Equal(now.Add(30*time.Minute)) || saved.Payload["k"] != "v" || !saved.CreatedAt.Equal(opened.CreatedAt) {
+			t.Fatalf("expire rewrote session unexpectedly: %+v", saved)
+		}
+		users, err := manager.ListActiveUsers(ctx)
+		if err != nil || len(users) != 0 {
+			t.Fatalf("active users after expire: %v, %v", users, err)
+		}
+
+		now = now.Add(time.Minute)
+		if err := manager.Expire(ctx, opened.ID, 0); err != nil {
+			t.Fatalf("clear deadline: %v", err)
+		}
+		<-events
+		saved, err = manager.Get(ctx, opened.ID, false)
+		if err != nil || !saved.DeletedAt.IsZero() || saved.ExpiresAt.After(now) {
+			t.Fatalf("deleteAfter <= 0 should drop the deadline: %+v, %v", saved, err)
+		}
+		if _, err := manager.Refresh(ctx, opened.ID, time.Minute, time.Hour); err != nil {
+			t.Fatalf("refresh after expire: %v", err)
+		}
+		<-events
+		if _, err := manager.Get(ctx, opened.ID, true); err != nil {
+			t.Fatalf("session should be active after refresh: %v", err)
+		}
+
+		now = now.Add(2 * time.Hour)
+		if err := manager.Expire(ctx, opened.ID, time.Minute); err != session.ErrSessionDeleted {
+			t.Fatalf("expire past deletion: %v", err)
+		}
+		cancel()
+		now = time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC)
 	}
 }
 

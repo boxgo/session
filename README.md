@@ -11,7 +11,8 @@
 - 单会话 / 多会话模式
 - 过期时间（`ExpiresAt`）与删除时间（`DeletedAt`）双生命周期
 - 已过期但未删除会话可 `Refresh` 恢复生效
-- 会话变动事件监听（创建、刷新、删除、替换、清理）
+- 可立即逻辑过期并保留可恢复期限
+- 会话变动事件监听（创建、刷新、过期、删除、替换、清理）
 - 事件监听支持开关（默认关闭）
 - 通过 `session.Store` 使用内存、Redis 或自定义存储后端
 - 用户维度会话管理（查询、删除、批量删除）
@@ -38,7 +39,7 @@ go get github.com/boxgo/session@latest github.com/boxgo/session/store/redis@late
 - `DeletedAt`：会话删除时间，达到该时间后会话视为删除态，不能刷新
 - `Purge`：物理清理 `DeletedAt <= now` 的会话，释放存储空间
 
-> 语义说明：过期和删除是独立状态。会话可以“过期但未删除”，此时可调用 `Refresh(ctx, id, ttl, deleteAfter)` 重新生效：`ttl`、`deleteAfter` 与 `Open` 含义相同，会从**当前时间**重算 `ExpiresAt` 与 `DeletedAt`（`deleteAfter <= 0` 时 `DeletedAt` 置空）。若已到删除时间，则 `Refresh` 返回 `ErrSessionDeleted`。
+> 语义说明：过期和删除是独立状态。会话可以“过期但未删除”，此时可调用 `Refresh(ctx, id, ttl, deleteAfter)` 重新生效：`ttl`、`deleteAfter` 与 `Open` 含义相同，会从**当前时间**重算 `ExpiresAt` 与 `DeletedAt`（`deleteAfter <= 0` 时 `DeletedAt` 置空）。`Expire(ctx, id, deleteAfter)` 会立刻把 `ExpiresAt` 设为当前时间，并按同样规则保留可恢复期限。若已到删除时间，则 `Refresh` 和 `Expire` 返回 `ErrSessionDeleted`。
 
 ## 快速开始
 
@@ -99,7 +100,7 @@ defer cancel()
 
 go func() {
     for evt := range ch {
-        // evt.Type: EventCreated / EventRefreshed / EventDeleted / EventReplaced / EventPurged
+        // evt.Type: EventCreated / EventRefreshed / EventExpired / EventDeleted / EventReplaced / EventPurged
     }
 }()
 ```
@@ -113,6 +114,7 @@ go func() {
 | 创建 | `Create(ctx, userID, ttl, deleteAfter, payload)` | 返回 `(*Session, error)`，由库签发新 ID。单会话模式会撤销该用户的其他会话。 |
 | 打开 | `Open(ctx, userID, sessionID, ttl, deleteAfter, payload)` | 返回 `(*Session, error)`。传入 ID 可创建或更新指定会话，传空 ID 等同于 `Create`。 |
 | 续期 | `Refresh(ctx, sessionID, ttl, deleteAfter)` | 返回更新后的 `(*Session, error)`。即使会话已过期，只要尚未被撤销且未到删除期限，就可以恢复活跃。 |
+| 立即过期 | `Expire(ctx, sessionID, deleteAfter)` | 返回 `error`。立刻使会话失去活跃状态，并按 `deleteAfter` 保留可刷新期限。 |
 | 查单条 | `Get(ctx, sessionID, activeOnly)` | 返回 `(*Session, error)`。查无记录或被活跃状态过滤时返回 `ErrSessionNotFound`。 |
 | 按用户查询 | `ListByUser(ctx, userID, activeOnly)` | 返回 `([]*Session, error)`。没有符合条件的会话时返回空列表。 |
 | 列出活跃用户 | `ListActiveUsers(ctx)` | 返回 `([]string, error)`，每个用户至少有一条活跃会话。 |
@@ -120,7 +122,7 @@ go func() {
 | 清理 | `Purge(ctx)` | 返回 `([]string, error)`，其中包含已确认清理的会话 ID。部分批次失败时，已清理的 ID 会随错误一起返回。 |
 | 订阅事件 | `Subscribe(buffer)` | 返回监听器 ID、事件通道和取消函数。先通过 `WithEventEnabled(true)` 启用事件，再按需订阅。参见[事件监听](#事件监听)。 |
 
-- **时间参数**。`ttl` 必须大于 0，决定会话何时失去活跃状态。`deleteAfter` 决定会话何时进入删除状态，传 0 或负值表示不设删除期限。创建、打开和续期都从当前时间计算这两个截止时间。
+- **时间参数**。`ttl` 必须大于 0，决定会话何时失去活跃状态。`deleteAfter` 决定会话何时进入删除状态，传 0 或负值表示不设删除期限。创建、打开、续期和立即过期都从当前时间计算截止时间。`Expire` 不接收 `ttl`，它把过期时间设为当前时间。
 - **活跃状态**。`activeOnly=true` 过滤已过期或已删除的会话。`false` 可读取仍保存在后端的历史记录。
 - **Redis 分桶**。请完整保存库返回的 ID。跨桶更换会话所属用户时，为新用户签发新 ID。Redis 多会话创建在脚本缓存命中时只需一次网络往返。键布局、冲突处理及 Store 装饰器的转发方法见[Redis 后端说明](store/redis/README.md#redis-键与索引约定)。
 
@@ -129,6 +131,7 @@ go func() {
 - `NewManager(store, opts...)`：创建会话管理器，默认多会话、事件关闭
 - `Create(ctx, userID, ttl, deleteAfter, payload)` 签发新的会话 ID 并保存会话。现有 `Open` 方法传空 ID 也会签发新 ID。
 - `Refresh(ctx, sessionID, ttl, deleteAfter)`：从未删除会话刷新；`ttl`、`deleteAfter` 与 `Open` 一致，从当前时刻重算 `ExpiresAt` 与 `DeletedAt`
+- `Expire(ctx, sessionID, deleteAfter)`：立即逻辑过期，并按 `deleteAfter` 保留可恢复期限
 - `WithMode(ModeSingle|ModeMulti)`：配置单会话或多会话模式
 - `WithEventEnabled(bool)`：开启/关闭事件监听能力（默认 `false`）
 - `WithNowFunc(fn)`：注入时钟函数（测试场景常用）
@@ -146,7 +149,7 @@ go func() {
 
 - `Session`：会话实体，核心字段包含 `ID`、`UserID`、`ExpiresAt`、`DeletedAt`
 - `SessionMode`：会话模式枚举，`ModeSingle`（单会话）/`ModeMulti`（多会话）
-- `EventType`：事件类型枚举，`EventCreated` / `EventRefreshed` / `EventDeleted` / `EventReplaced` / `EventPurged`
+- `EventType`：事件类型枚举，`EventCreated` / `EventRefreshed` / `EventExpired` / `EventDeleted` / `EventReplaced` / `EventPurged`
 - `SessionEvent`：事件结构体，包含事件类型、用户、会话ID、时间与可选会话快照
 - `Store`：存储后端接口，可自行实现并注入到 `NewManager`
 - `Option`：管理器配置函数类型，通过 `opts...` 传入 `NewManager`
