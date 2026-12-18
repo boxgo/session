@@ -44,6 +44,7 @@ func run(ctx context.Context) (runErr error) {
 	addrs := flag.String("addrs", "", "comma-separated Redis cluster endpoints")
 	prefix := flag.String("prefix", "", "unique Redis namespace sessionbench-<16 lowercase hex digits>")
 	cleanup := flag.Bool("cleanup-only", false, "remove only the supplied benchmark namespace")
+	codecName := flag.String("codec", "json", "redis codec: json, sonic, or msgpack")
 	flag.Parse()
 	if *workers < 1 || *workers > 512 || *samples < 1 {
 		return errors.New("workers must be in 1..512 and samples positive")
@@ -106,12 +107,16 @@ func run(ctx context.Context) (runErr error) {
 				runErr = fmt.Errorf("run status %v; namespace cleanup failed: %w", runErr, e)
 			}
 		}()
-		store = sessredis.NewRedisStore(c, *prefix)
+		codec, err := sessionCodec(*codecName)
+		if err != nil {
+			return err
+		}
+		store = sessredis.NewRedisStoreWithCodec(c, *prefix, codec)
 	default:
 		return errors.New("unknown backend")
 	}
 	mgr := session.NewManager(store, session.WithMode(session.ModeMulti))
-	emit(map[string]interface{}{"event": "config", "backend": *backend, "workers": *workers, "samples": *samples, "users": levels, "go": runtime.Version(), "gomaxprocs": runtime.GOMAXPROCS(0), "sessions_per_user": perUser, "prefix": *prefix})
+	emit(map[string]interface{}{"event": "config", "backend": *backend, "codec": *codecName, "workers": *workers, "samples": *samples, "users": levels, "go": runtime.Version(), "gomaxprocs": runtime.GOMAXPROCS(0), "sessions_per_user": perUser, "prefix": *prefix})
 	var issuedIDs []string
 	for _, users := range levels {
 		total := users * perUser
@@ -248,6 +253,19 @@ func validate(s *session.Session, err error, uid, sid string) error {
 		return fmt.Errorf("unexpected result for %s/%s", uid, sid)
 	}
 	return nil
+}
+
+func sessionCodec(name string) (sessredis.Codec, error) {
+	switch name {
+	case "json":
+		return sessredis.JSONCodec(), nil
+	case "sonic":
+		return sessredis.SonicCodec(), nil
+	case "msgpack":
+		return sessredis.MsgpackCodec(), nil
+	default:
+		return nil, errors.New("codec must be json, sonic, or msgpack")
+	}
 }
 
 func emit(value interface{}) {
