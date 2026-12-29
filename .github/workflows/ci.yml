@@ -1,10 +1,11 @@
-# 单元测试 + benchmark（go.work；多 Go 版本矩阵）
+# 单元测试 + benchmark 报告（go.work；多 Go 版本矩阵）
 name: CI
 
 on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -33,22 +34,127 @@ jobs:
         run: go test -count=1 ./... ./store/redis/...
 
   benchmark:
-    name: Benchmarks (Go ${{ matrix.go-version }})
+    name: Benchmarks
+    needs: test
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        go-version: ["1.19", "1.21", "1.23", "stable"]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      BENCH_COUNT: "5"
+      BENCH_TIME: 300ms
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version: stable
           cache: true
           cache-dependency-path: |
             go.sum
             store/redis/go.sum
 
-      - name: go test -bench
-        run: go test -run='^$' -bench=. -benchmem -count=1 -benchtime=200ms ./... ./store/redis/...
+      - name: Install Redis and benchstat
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          go install golang.org/x/perf/cmd/benchstat@v0.0.0-20261209194708-331cfee220ce
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Start isolated Redis
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/session-batch-redis"
+          mkdir -p "$dir"
+          sock="$dir/redis.sock"
+          redis-server --port 0 --unixsocket "$sock" --unixsocketperm 700 \
+            --dir "$dir" --save "" --appendonly no --daemonize yes
+          for _ in $(seq 1 50); do
+            if [ -S "$sock" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -S "$sock"
+          echo "SESSION_BATCH_TEST_SOCKET=$sock" >> "$GITHUB_ENV"
+          echo "SESSION_BENCH_REDIS_SERVER=$(command -v redis-server)" >> "$GITHUB_ENV"
+
+      - name: Run current benchmarks
+        run: bash scripts/ci-benchmark.sh "$PWD" "$RUNNER_TEMP/bench-head.txt"
+
+      - name: Run base benchmarks
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/bench-base"
+          git worktree add --detach "$base" "${{ github.event.pull_request.base.sha }}"
+          bash scripts/ci-benchmark.sh "$base" "$RUNNER_TEMP/bench-base.txt"
+
+      - name: Write report
+        run: |
+          set -euo pipefail
+          report_args=(
+            --head "$RUNNER_TEMP/bench-head.txt"
+            --out "$RUNNER_TEMP/benchmark-report.md"
+            --sha "${{ github.sha }}"
+            --go-version "$(go env GOVERSION)"
+            --count "$BENCH_COUNT"
+            --benchtime "$BENCH_TIME"
+            --redis "redis-server unix socket + per-benchmark redis-server"
+          )
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            benchstat "$RUNNER_TEMP/bench-base.txt" "$RUNNER_TEMP/bench-head.txt" \
+              | tee "$RUNNER_TEMP/benchstat.txt"
+            report_args+=(
+              --base "$RUNNER_TEMP/bench-base.txt"
+              --base-sha "${{ github.event.pull_request.base.sha }}"
+              --benchstat "$RUNNER_TEMP/benchstat.txt"
+            )
+          fi
+          python3 scripts/bench_report.py "${report_args[@]}"
+          cat "$RUNNER_TEMP/benchmark-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-out
+          cp "$RUNNER_TEMP/bench-head.txt" "$RUNNER_TEMP/benchmark-report.md" benchmark-out/
+          if [ -f "$RUNNER_TEMP/bench-base.txt" ]; then
+            cp "$RUNNER_TEMP/bench-base.txt" benchmark-out/
+          fi
+          if [ -f "$RUNNER_TEMP/benchstat.txt" ]; then
+            cp "$RUNNER_TEMP/benchstat.txt" benchmark-out/
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report
+          path: benchmark-out
+
+      - name: Comment on pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- session-benchmark-report -->'
+          python3 - "$marker" "$RUNNER_TEMP/benchmark-report.md" "$RUNNER_TEMP/benchmark-comment.json" <<'PY'
+          import json, pathlib, sys
+          marker, report, out = sys.argv[1:]
+          body = marker + "\n\n" + pathlib.Path(report).read_text(encoding="utf-8")
+          pathlib.Path(out).write_text(json.dumps({"body": body}), encoding="utf-8")
+          PY
+          comment_id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n1)
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
+              --input "$RUNNER_TEMP/benchmark-comment.json" >/dev/null
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+              --input "$RUNNER_TEMP/benchmark-comment.json" >/dev/null
+          fi

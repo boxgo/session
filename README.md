@@ -265,7 +265,20 @@ go test . -bench . -benchmem -run '^$'
 go test ./store/redis/... -bench . -benchmem -run '^$'
 ```
 
-CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 **Go 1.19 / 1.21 / 1.23 / stable** 上分别跑单元测试与 benchmark（`fail-fast: false`，任一版本失败不影响其余矩阵）。
+CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 **Go 1.19 / 1.21 / 1.23 / stable** 上跑单元测试（`fail-fast: false`）。单元测试通过后，用当前 stable Go 跑完整 benchmark，并生成报告：
+
+- Redis 基准使用本机 `redis-server`
+- 默认 `-count=5 -benchtime=300ms`，报告取中位数
+- 结果写入 Actions 的 Job Summary，并上传 `benchmark-report` 产物
+- Pull Request 会再跑一遍基线提交，用 `benchstat` 对照，并更新同一条 PR 评论
+
+本地复现报告：
+
+```bash
+export SESSION_BENCH_REDIS_SERVER="$(command -v redis-server)"
+bash scripts/ci-benchmark.sh "$PWD" /tmp/bench-head.txt
+python3 scripts/bench_report.py --head /tmp/bench-head.txt --out /tmp/benchmark-report.md --count 5 --benchtime 300ms
+```
 
 ## 参与开发
 
