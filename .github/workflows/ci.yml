@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     env:
       BENCH_COUNT: "5"
@@ -183,6 +183,10 @@ jobs:
         with:
           name: benchmark-report
           path: benchmark-out
+
+      - name: Publish latest report
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        run: bash scripts/ci-publish-report.sh "$RUNNER_TEMP/benchmark-report.md"
 
       - name: Comment on pull request
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
