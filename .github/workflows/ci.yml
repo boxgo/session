@@ -37,13 +37,18 @@ jobs:
     name: Benchmarks
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
     env:
       BENCH_COUNT: "5"
       BENCH_TIME: 300ms
+      SESSIONBENCH_USERS: "1000,10000,100000"
+      SESSIONBENCH_WORKERS: "32"
+      SESSIONBENCH_SAMPLES: "5000"
+      SESSIONBENCH_TRIALS: "1"
+      SESSIONBENCH_CODEC: json
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,8 +88,14 @@ jobs:
           echo "SESSION_BATCH_TEST_SOCKET=$sock" >> "$GITHUB_ENV"
           echo "SESSION_BENCH_REDIS_SERVER=$(command -v redis-server)" >> "$GITHUB_ENV"
 
+      - name: Start local Redis Cluster
+        run: bash scripts/ci-redis-cluster.sh start "$RUNNER_TEMP/session-ci-cluster"
+
       - name: Run current benchmarks
         run: bash scripts/ci-benchmark.sh "$PWD" "$RUNNER_TEMP/bench-head.txt"
+
+      - name: Run current sessionbench
+        run: bash scripts/ci-sessionbench.sh "$PWD" "$RUNNER_TEMP/sessionbench-head.jsonl" "$RUNNER_TEMP/session-ci-cluster"
 
       - name: Run base benchmarks
         if: github.event_name == 'pull_request'
@@ -93,6 +104,9 @@ jobs:
           base="$RUNNER_TEMP/bench-base"
           git worktree add --detach "$base" "${{ github.event.pull_request.base.sha }}"
           bash scripts/ci-benchmark.sh "$base" "$RUNNER_TEMP/bench-base.txt"
+          if [ -d "$base/store/redis/cmd/sessionbench" ]; then
+            bash scripts/ci-sessionbench.sh "$base" "$RUNNER_TEMP/sessionbench-base.jsonl" "$RUNNER_TEMP/session-ci-cluster"
+          fi
 
       - name: Write report
         run: |
@@ -104,7 +118,9 @@ jobs:
             --go-version "$(go env GOVERSION)"
             --count "$BENCH_COUNT"
             --benchtime "$BENCH_TIME"
-            --redis "redis-server unix socket + per-benchmark redis-server"
+            --redis "redis-server unix socket + per-benchmark redis-server; sessionbench 使用本机 3 主 Redis Cluster"
+            --sessionbench "$RUNNER_TEMP/sessionbench-head.jsonl"
+            --sessionbench-trials "$SESSIONBENCH_TRIALS"
           )
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             benchstat "$RUNNER_TEMP/bench-base.txt" "$RUNNER_TEMP/bench-head.txt" \
@@ -114,17 +130,30 @@ jobs:
               --base-sha "${{ github.event.pull_request.base.sha }}"
               --benchstat "$RUNNER_TEMP/benchstat.txt"
             )
+            if [ -f "$RUNNER_TEMP/sessionbench-base.jsonl" ]; then
+              report_args+=(--sessionbench-base "$RUNNER_TEMP/sessionbench-base.jsonl")
+            fi
           fi
           python3 scripts/bench_report.py "${report_args[@]}"
           cat "$RUNNER_TEMP/benchmark-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop local Redis Cluster
+        if: always()
+        run: bash scripts/ci-redis-cluster.sh stop "$RUNNER_TEMP/session-ci-cluster"
 
       - name: Upload benchmark report
         run: |
           set -euo pipefail
           mkdir -p benchmark-out
           cp "$RUNNER_TEMP/bench-head.txt" "$RUNNER_TEMP/benchmark-report.md" benchmark-out/
+          if [ -f "$RUNNER_TEMP/sessionbench-head.jsonl" ]; then
+            cp "$RUNNER_TEMP/sessionbench-head.jsonl" benchmark-out/
+          fi
           if [ -f "$RUNNER_TEMP/bench-base.txt" ]; then
             cp "$RUNNER_TEMP/bench-base.txt" benchmark-out/
+          fi
+          if [ -f "$RUNNER_TEMP/sessionbench-base.jsonl" ]; then
+            cp "$RUNNER_TEMP/sessionbench-base.jsonl" benchmark-out/
           fi
           if [ -f "$RUNNER_TEMP/benchstat.txt" ]; then
             cp "$RUNNER_TEMP/benchstat.txt" benchmark-out/
