@@ -54,6 +54,21 @@ func NewManager(store Store, opts ...Option) *Manager {
 	return m
 }
 
+func (m *Manager) issueID(userID string) (string, error) {
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", err
+	}
+	id := base64.RawURLEncoding.EncodeToString(secret[:])
+	if f, ok := m.store.(SessionIDFormatter); ok {
+		id = f.FormatSessionID(userID, id)
+	}
+	if id == "" {
+		return "", ErrInvalidArgument
+	}
+	return id, nil
+}
+
 // Create 创建新会话，由库生成 ID；调用方使用返回的 Session.ID 读取或续期。
 func (m *Manager) Create(ctx context.Context, userID string, ttl, deleteAfter time.Duration, payload map[string]string) (*Session, error) {
 	return m.Open(ctx, userID, "", ttl, deleteAfter, payload)
@@ -72,16 +87,10 @@ func (m *Manager) Open(
 	}
 	issuedID := sessionID == ""
 	if issuedID {
-		var secret [32]byte
-		if _, err := rand.Read(secret[:]); err != nil {
+		var err error
+		sessionID, err = m.issueID(userID)
+		if err != nil {
 			return nil, err
-		}
-		sessionID = base64.RawURLEncoding.EncodeToString(secret[:])
-		if formatter, ok := m.store.(SessionIDFormatter); ok {
-			sessionID = formatter.FormatSessionID(userID, sessionID)
-			if sessionID == "" {
-				return nil, ErrInvalidArgument
-			}
 		}
 	}
 
