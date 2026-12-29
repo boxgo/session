@@ -49,6 +49,9 @@ jobs:
       SESSIONBENCH_SAMPLES: "5000"
       SESSIONBENCH_TRIALS: "1"
       SESSIONBENCH_CODEC: json
+      BATCHBENCH_WORKERS: "32"
+      BATCHBENCH_CALLS: "8000"
+      BATCHBENCH_TRIALS: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,6 +100,9 @@ jobs:
       - name: Run current sessionbench
         run: bash scripts/ci-sessionbench.sh "$PWD" "$RUNNER_TEMP/sessionbench-head.jsonl" "$RUNNER_TEMP/session-ci-cluster"
 
+      - name: Run current batchbench
+        run: bash scripts/ci-batchbench.sh "$PWD" "$RUNNER_TEMP/batchbench-head.jsonl" "$RUNNER_TEMP/session-ci-cluster"
+
       - name: Run base benchmarks
         if: github.event_name == 'pull_request'
         run: |
@@ -106,6 +112,9 @@ jobs:
           bash scripts/ci-benchmark.sh "$base" "$RUNNER_TEMP/bench-base.txt"
           if [ -d "$base/store/redis/cmd/sessionbench" ]; then
             bash scripts/ci-sessionbench.sh "$base" "$RUNNER_TEMP/sessionbench-base.jsonl" "$RUNNER_TEMP/session-ci-cluster"
+          fi
+          if [ -d "$base/store/redis/cmd/batchbench" ]; then
+            bash scripts/ci-batchbench.sh "$base" "$RUNNER_TEMP/batchbench-base.jsonl" "$RUNNER_TEMP/session-ci-cluster"
           fi
 
       - name: Write report
@@ -121,6 +130,8 @@ jobs:
             --redis "redis-server unix socket + per-benchmark redis-server; sessionbench 使用本机 3 主 Redis Cluster"
             --sessionbench "$RUNNER_TEMP/sessionbench-head.jsonl"
             --sessionbench-trials "$SESSIONBENCH_TRIALS"
+            --batchbench "$RUNNER_TEMP/batchbench-head.jsonl"
+            --batchbench-trials "$BATCHBENCH_TRIALS"
           )
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             benchstat "$RUNNER_TEMP/bench-base.txt" "$RUNNER_TEMP/bench-head.txt" \
@@ -132,6 +143,9 @@ jobs:
             )
             if [ -f "$RUNNER_TEMP/sessionbench-base.jsonl" ]; then
               report_args+=(--sessionbench-base "$RUNNER_TEMP/sessionbench-base.jsonl")
+            fi
+            if [ -f "$RUNNER_TEMP/batchbench-base.jsonl" ]; then
+              report_args+=(--batchbench-base "$RUNNER_TEMP/batchbench-base.jsonl")
             fi
           fi
           python3 scripts/bench_report.py "${report_args[@]}"
@@ -149,11 +163,17 @@ jobs:
           if [ -f "$RUNNER_TEMP/sessionbench-head.jsonl" ]; then
             cp "$RUNNER_TEMP/sessionbench-head.jsonl" benchmark-out/
           fi
+          if [ -f "$RUNNER_TEMP/batchbench-head.jsonl" ]; then
+            cp "$RUNNER_TEMP/batchbench-head.jsonl" benchmark-out/
+          fi
           if [ -f "$RUNNER_TEMP/bench-base.txt" ]; then
             cp "$RUNNER_TEMP/bench-base.txt" benchmark-out/
           fi
           if [ -f "$RUNNER_TEMP/sessionbench-base.jsonl" ]; then
             cp "$RUNNER_TEMP/sessionbench-base.jsonl" benchmark-out/
+          fi
+          if [ -f "$RUNNER_TEMP/batchbench-base.jsonl" ]; then
+            cp "$RUNNER_TEMP/batchbench-base.jsonl" benchmark-out/
           fi
           if [ -f "$RUNNER_TEMP/benchstat.txt" ]; then
             cp "$RUNNER_TEMP/benchstat.txt" benchmark-out/

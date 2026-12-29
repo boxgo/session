@@ -278,6 +278,133 @@ def append_sessionbench_section(lines: list[str], args: argparse.Namespace) -> N
         lines.append("")
 
 
+BATCHBENCH_OPS = (
+    ("seq_create_open", "连续 Create + Create", None),
+    ("batch_create_open", "Batch 内两次 Create", "seq_create_open"),
+    ("seq_get_refresh", "连续 Get + Refresh", None),
+    ("batch_get_refresh", "Batch 内 Get + Refresh", "seq_get_refresh"),
+    ("batch_preload_refresh", "Batch 内 Preload 后 Get + Refresh", "seq_get_refresh"),
+)
+
+
+def parse_batchbench(path: Path) -> dict:
+    configs: list[dict] = []
+    phases: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    errors = 0
+    cleanups: list[dict] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = event.get("event")
+        if kind == "config" or (kind is None and "workers" in event and "op" not in event):
+            configs.append(event)
+            continue
+        if kind == "cleanup":
+            cleanups.append(event)
+            continue
+        op = event.get("op")
+        if not op:
+            continue
+        phases[str(op)]["ops"].append(float(event["ops_per_sec"]))
+        if "p50_us" in event:
+            phases[str(op)]["p50"].append(float(event["p50_us"]))
+            phases[str(op)]["p95"].append(float(event["p95_us"]))
+            phases[str(op)]["p99"].append(float(event["p99_us"]))
+        elif "p50_ms" in event:
+            phases[str(op)]["p50"].append(float(event["p50_ms"]) * 1000)
+            phases[str(op)]["p95"].append(float(event["p95_ms"]) * 1000)
+            phases[str(op)]["p99"].append(float(event["p99_ms"]) * 1000)
+        errors += int(event.get("errors") or 0)
+    return {
+        "config": configs[-1] if configs else {},
+        "trials": max(len(configs), max((len(series["ops"]) for series in phases.values()), default=0)),
+        "phases": phases,
+        "errors": errors,
+        "cleanups": cleanups,
+    }
+
+
+def batch_speedup(current: float | None, baseline: float | None) -> str:
+    if not current or not baseline:
+        return "—"
+    return f"{current / baseline:.2f}x"
+
+
+def append_batchbench_section(lines: list[str], args: argparse.Namespace) -> None:
+    if not args.batchbench:
+        return
+    head = parse_batchbench(Path(args.batchbench))
+    config = head["config"]
+    lines.extend(
+        [
+            "## Batch 对照（Redis Cluster）",
+            "",
+            "同一用户下，连续两次 `Manager` 调用对照 Batch 一次提交。",
+            "创建阶段分别写入两个前缀下的凭证会话和账号会话；读取阶段对已有记录做一次 Get 加一次 Refresh。",
+            "CI 在 runner 本机 3 主 Redis Cluster 上运行，数字用于观察同一流水线前后变化。",
+            "",
+            f"- Workers / calls: `{config.get('workers', 'unknown')}` / `{config.get('calls', 'unknown')}`",
+            f"- 轮次: `{head['trials'] or args.batchbench_trials}`",
+            f"- 错误数: `{head['errors']}`",
+            "",
+        ]
+    )
+    remaining = [item.get("remaining") for item in head["cleanups"]]
+    if remaining:
+        lines.append(f"- 清理后剩余键: `{', '.join(str(n) for n in remaining)}`")
+        lines.append("")
+
+    if args.batchbench_base and Path(args.batchbench_base).is_file():
+        base = parse_batchbench(Path(args.batchbench_base))
+        lines.extend(
+            [
+                "### 相对基线",
+                "",
+                "| 调用 | 基线 次/秒 | 当前 次/秒 | 变化 |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+        )
+        for op, label, _ in BATCHBENCH_OPS:
+            old = median(base["phases"].get(op, {}).get("ops", []))
+            new = median(head["phases"].get(op, {}).get("ops", []))
+            if old and new:
+                change = f"{(new / old - 1.0) * 100:+.1f}%"
+            else:
+                change = "—"
+            lines.append(f"| {label} | {fmt_rate(old)} | {fmt_rate(new)} | {change} |")
+        lines.append("")
+
+    lines.extend(
+        [
+            "### 连续调用与 Batch",
+            "",
+            "| 调用 | 吞吐（次/秒） | 相对连续调用 | P50（ms） | P95（ms） | P99（ms） |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for op, label, baseline_op in BATCHBENCH_OPS:
+        series = head["phases"].get(op, {})
+        current = median(series.get("ops", []))
+        baseline = median(head["phases"].get(baseline_op, {}).get("ops", [])) if baseline_op else None
+        speedup = "1.00x" if baseline_op is None and current else batch_speedup(current, baseline)
+        lines.append(
+            "| {label} | {ops} | {speedup} | {p50} | {p95} | {p99} |".format(
+                label=label,
+                ops=fmt_rate(current),
+                speedup=speedup,
+                p50=fmt_us_as_ms(median(series.get("p50", []))),
+                p95=fmt_us_as_ms(median(series.get("p95", []))),
+                p99=fmt_us_as_ms(median(series.get("p99", []))),
+            )
+        )
+    lines.append("")
+
+
 def build_report(args: argparse.Namespace) -> str:
     head, skipped, meta = parse_bench(Path(args.head))
     lines = [
@@ -333,6 +460,7 @@ def build_report(args: argparse.Namespace) -> str:
         lines.extend(f"- `{name}`" for name in skipped)
         lines.append("")
     append_sessionbench_section(lines, args)
+    append_batchbench_section(lines, args)
     return "\n".join(lines)
 
 
@@ -351,6 +479,9 @@ def main() -> None:
     parser.add_argument("--sessionbench")
     parser.add_argument("--sessionbench-base")
     parser.add_argument("--sessionbench-trials", default="1")
+    parser.add_argument("--batchbench")
+    parser.add_argument("--batchbench-base")
+    parser.add_argument("--batchbench-trials", default="1")
     args = parser.parse_args()
     Path(args.out).write_text(build_report(args), encoding="utf-8")
 

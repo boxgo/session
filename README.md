@@ -265,8 +265,9 @@ CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 **Go 1.19 / 1.
 - Redis 基准使用本机 `redis-server`，Batch 基准走独立 Unix socket
 - 默认 `-count=5 -benchtime=300ms`，报告取中位数
 - 另外在本机 3 主 Redis Cluster 上跑一轮 `sessionbench`，档位为 1,000 / 10,000 / 100,000 用户，每用户 5 条会话
+- 同一套 Cluster 上再跑一轮 Batch 对照：连续 `Create + Create` / `Get + Refresh` 对比 Batch 与 Preload，默认 32 并发、每阶段 8,000 次
 - 结果写入 Actions 的 Job Summary，并上传 `benchmark-report` 产物
-- Pull Request 会再跑一遍基线提交的 microbenchmark 和 `sessionbench`，用 `benchstat` 对照，并更新同一条 PR 评论
+- Pull Request 会再跑一遍基线提交的 microbenchmark、`sessionbench` 和 Batch 对照，用 `benchstat` 对照，并更新同一条 PR 评论
 
 本地复现报告：
 
@@ -277,7 +278,8 @@ export SESSION_BATCH_TEST_SOCKET=/tmp/session-batch.sock
 bash scripts/ci-benchmark.sh "$PWD" /tmp/bench-head.txt
 bash scripts/ci-redis-cluster.sh start /tmp/session-ci-cluster
 bash scripts/ci-sessionbench.sh "$PWD" /tmp/sessionbench-head.jsonl /tmp/session-ci-cluster
-python3 scripts/bench_report.py --head /tmp/bench-head.txt --sessionbench /tmp/sessionbench-head.jsonl --out /tmp/benchmark-report.md --count 5 --benchtime 300ms
+bash scripts/ci-batchbench.sh "$PWD" /tmp/batchbench-head.jsonl /tmp/session-ci-cluster
+python3 scripts/bench_report.py --head /tmp/bench-head.txt --sessionbench /tmp/sessionbench-head.jsonl --batchbench /tmp/batchbench-head.jsonl --out /tmp/benchmark-report.md --count 5 --benchtime 300ms
 bash scripts/ci-redis-cluster.sh stop /tmp/session-ci-cluster
 ```
 
